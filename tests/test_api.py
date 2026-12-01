@@ -249,11 +249,33 @@ def test_retraction_audit_trail(client):
     put_sync(client, (1000, 1010, 5000), (2000, 2010, 6000))
     make_handover(client, 1470, 1480, 5470)
     publish(client, 1)
-    put_sync(client, (1035, 1040, 5000), (2035, 2040, 6000))
-    rows = client.get("/api/publications/retractions").json()["retractions"]
-    assert len(rows) == 1
-    assert rows[0]["revision"] == 1
-    assert rows[0]["close_reason"] == "sync_points_corrected_verdict_changed"
+    r = put_sync(client, (1035, 1040, 5000), (2035, 2040, 6000))
+    correction_batch = r.json()["retraction_batch_id"]
+    assert correction_batch is not None
+
+    flow = client.get("/api/publications/retractions").json()
+    assert flow["ordering"] == "retraction_batch_id_desc"
+    assert len(flow["batches"]) == 1
+    batch = flow["batches"][0]
+    assert batch["retraction_batch_id"] == correction_batch
+    assert batch["kind"] == "correction"
+    assert len(batch["retractions"]) == 1
+    entry = batch["retractions"][0]
+    assert entry["revision"] == 1
+    assert entry["close_reason"] == "sync_points_corrected_verdict_changed"
+    assert entry["retraction_batch_id"] == correction_batch
+    # Each entry still carries the original signature time and announcement
+    # version alongside the withdrawal reason.
+    assert entry["signed_at"]
+    assert entry["status"] == "retracted"
+    # No pre-batch records in a fresh database.
+    assert flow["legacy_retractions"] == []
+
+    # The batch id from the success response reconciles to the same batch.
+    looked_up = client.get(
+        f"/api/publications/retractions/batches/{correction_batch}"
+    ).json()
+    assert looked_up == batch
 
     versions = client.get("/api/handovers/1/publications").json()["publications"]
     assert [v["revision"] for v in versions] == [1]

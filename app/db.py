@@ -43,6 +43,19 @@ CREATE TABLE IF NOT EXISTS handover (
     created_at       TEXT NOT NULL
 );
 
+-- One withdrawal batch: a manual retraction always opens its own batch; a
+-- single sync-point correction that withdraws several announcements shares
+-- one batch.  The AUTOINCREMENT primary key is the actual landing order: it
+-- is strictly increasing and never reused, so ordering stays correct even
+-- when two batches share the same millisecond or the wall clock is wound
+-- backwards.  Rows are immutable once committed.
+CREATE TABLE IF NOT EXISTS retraction_batch (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL CHECK (kind IN ('manual', 'correction')),
+    reason      TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS publication (
     id                      INTEGER PRIMARY KEY AUTOINCREMENT,
     handover_id             INTEGER NOT NULL REFERENCES handover(id),
@@ -57,6 +70,7 @@ CREATE TABLE IF NOT EXISTS publication (
     signed_at               TEXT NOT NULL,
     closed_at               TEXT,
     close_reason            TEXT,
+    retraction_batch_id     INTEGER REFERENCES retraction_batch(id),
     UNIQUE (handover_id, revision)
 );
 
@@ -66,6 +80,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_active_publication_per_handover
 CREATE INDEX IF NOT EXISTS publication_by_handover
     ON publication(handover_id, revision DESC);
 """
+
+# Created separately from SCHEMA: on a legacy database the publication table
+# predates the retraction_batch_id column, so an index referencing it cannot be
+# part of the initial script and is only built once migration has added the
+# column (see Database._migrate_legacy_schema).
+RETRACTION_BATCH_INDEX = (
+    "CREATE INDEX IF NOT EXISTS publication_by_retraction_batch "
+    "ON publication(retraction_batch_id) "
+    "WHERE retraction_batch_id IS NOT NULL"
+)
 
 
 def utc_now() -> str:
@@ -122,9 +146,27 @@ class Database:
         conn = self.connect()
         try:
             conn.executescript(SCHEMA)
+            self._migrate_legacy_schema(conn)
+            conn.execute(RETRACTION_BATCH_INDEX)
             conn.execute(
                 "INSERT OR IGNORE INTO race (id, name, created_at) VALUES (?, ?, ?)",
                 (RACE_ID, RACE_NAME, utc_now()),
             )
         finally:
             conn.close()
+
+    @staticmethod
+    def _migrate_legacy_schema(conn: sqlite3.Connection) -> None:
+        """Upgrade databases created before withdrawal batches existed.
+
+        Older databases lack ``publication.retraction_batch_id``.  The column
+        is added nullable, so retractions recorded by the old version keep a
+        NULL batch: they stay queryable and are surfaced as "unknown" batch /
+        ordering in the audit flow, rather than being rewritten or hidden.
+        """
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(publication)")}
+        if "retraction_batch_id" not in columns:
+            conn.execute(
+                "ALTER TABLE publication ADD COLUMN retraction_batch_id "
+                "INTEGER REFERENCES retraction_batch(id)"
+            )

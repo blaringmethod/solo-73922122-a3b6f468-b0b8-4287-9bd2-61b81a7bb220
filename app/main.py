@@ -23,7 +23,8 @@ from .schemas import (
     MaintenanceIn,
     PublicationListOut,
     PublicationOut,
-    RetractionListOut,
+    RetractionBatchListOut,
+    RetractionBatchOut,
     RetractionOut,
     SyncPointsOut,
     SyncPointsReplaceIn,
@@ -83,7 +84,9 @@ def create_app(database_path: str | None = None) -> FastAPI:
             "闪光在 A 机上的时刻区间 [a_from_ms, a_to_ms]（含端点）与 B 机上的"
             "时刻 b_ms。仅当所有对时点存在同一固定时差时才接受；无共同解则返回 "
             "422 并原样保留旧记录。接受后会重新校验所有生效公告：判定仍成立的保留，"
-            "不再成立或无法确定的立即在同一事务内撤回。"
+            "不再成立或无法确定的立即在同一事务内撤回，且这些撤回**归为同一批**，"
+            "响应以 `retraction_batch_id` 返回批号；本次更正没有撤下任何公告时"
+            "`retraction_batch_id` 为 null，不产生批号。"
         ),
     )
     def put_sync_points(payload: SyncPointsReplaceIn) -> dict:
@@ -164,7 +167,10 @@ def create_app(database_path: str | None = None) -> FastAPI:
         tags=["判定"],
         summary="撤下（撤回）当前生效公告",
         description=(
-            "裁判手动撤回。已被撤回的公告不会自动再生；如需再次公布必须重新签名。"
+            "裁判手动撤回。一次手动撤回**单独成批**，成功响应返回 "
+            "`retraction_batch_id` 作为批号，可凭它到撤回流水对账。"
+            "已被撤回的公告不会自动再生；如需再次公布必须重新签名。"
+            "批号与公告更新在同一事务内写入，写库失败则两者都保持原样。"
         ),
     )
     def retract(
@@ -184,31 +190,34 @@ def create_app(database_path: str | None = None) -> FastAPI:
 
     @app.get(
         "/api/publications/retractions",
-        response_model=RetractionListOut,
+        response_model=RetractionBatchListOut,
         tags=["判定"],
-        summary="查看撤回记录（含更正触发的自动撤回）",
+        summary="查看撤回流水（按实际落库批次倒序）",
+        description=(
+            "撤回按**落库批次**组织，批号即实际写入顺序（单调递增、不复用），"
+            "不依赖墙钟时间：两笔撤回挤在同一毫秒、或赛务机时钟被往回调，"
+            "先后顺序仍然正确。一次手动撤回单独成批；一次对时更正撤下的多个"
+            "公告归在同一批。每批列出每条撤回公告的原签名时间、撤回原因与公告"
+            "版本。旧库中无法核实批次的撤回列在 `legacy_retractions`，批次与"
+            "先后标为未知（`retraction_batch_id` 为 null）。"
+        ),
     )
     def get_retractions() -> dict:
-        with db.read_tx() as conn:
-            rows = conn.execute(
-                "SELECT handover_id, revision, verdict, signed_at, closed_at, "
-                "close_reason FROM publication WHERE status = 'retracted' "
-                "ORDER BY closed_at DESC, id DESC"
-            ).fetchall()
-        return {
-            "retractions": [
-                {
-                    "handover_id": row["handover_id"],
-                    "revision": row["revision"],
-                    "status": "retracted",
-                    "verdict": row["verdict"],
-                    "signed_at": row["signed_at"],
-                    "closed_at": row["closed_at"],
-                    "close_reason": row["close_reason"],
-                }
-                for row in rows
-            ]
-        }
+        return service.list_retraction_batches(db)
+
+    @app.get(
+        "/api/publications/retractions/batches/{batch_id}",
+        response_model=RetractionBatchOut,
+        tags=["判定"],
+        summary="按批号核对一笔撤回批次（重启后仍可查）",
+        description=(
+            "裁判用成功响应里返回的批号到此对账。批次记录持久化在数据库中，"
+            "服务重启后批号不变、仍可查到原批及其中每条撤回（原时间、原因、"
+            "公告版本）。批号不存在（含无法核实的旧批次）返回 404。"
+        ),
+    )
+    def get_retraction_batch(batch_id: int) -> dict:
+        return service.get_retraction_batch(db, batch_id)
 
     # ------------------------------------------------------------- spectators
 

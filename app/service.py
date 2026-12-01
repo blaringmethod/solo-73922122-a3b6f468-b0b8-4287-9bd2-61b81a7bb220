@@ -118,6 +118,39 @@ def _active_publication(
     ).fetchone()
 
 
+def _open_retraction_batch(
+    conn: sqlite3.Connection, kind: str, reason: str
+) -> int:
+    """Open a withdrawal batch inside the current writer transaction.
+
+    ``id`` is an AUTOINCREMENT primary key, hence strictly increasing with the
+    actual commit/landing order and independent of the wall clock: batches
+    sharing a millisecond, or created after the clock was wound back, still
+    sort correctly.  A batch is only opened when at least one announcement is
+    actually withdrawn, so a correction that retracts nothing emits no id.
+    """
+    cur = conn.execute(
+        "INSERT INTO retraction_batch (kind, reason, created_at) "
+        "VALUES (?, ?, ?)",
+        (kind, reason, utc_now()),
+    )
+    return int(cur.lastrowid)
+
+
+def _retraction_out(row: sqlite3.Row) -> dict:
+    """Shape one withdrawn publication row for the audit flow."""
+    return {
+        "handover_id": row["handover_id"],
+        "revision": row["revision"],
+        "status": "retracted",
+        "verdict": row["verdict"],
+        "signed_at": row["signed_at"],
+        "closed_at": row["closed_at"],
+        "close_reason": row["close_reason"],
+        "retraction_batch_id": row["retraction_batch_id"],
+    }
+
+
 def _judgement(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
     offset, reason = _current_offset(conn)
     determination = determine(
@@ -203,6 +236,7 @@ def replace_sync_points(db: Database, points: list[SyncPoint]) -> dict:
             "WHERE p.status = 'active'"
         ).fetchall()
 
+        batch_id: int | None = None
         for pub in active_rows:
             determination = determine(
                 Handover(
@@ -222,11 +256,17 @@ def replace_sync_points(db: Database, points: list[SyncPoint]) -> dict:
                 if determination.verdict is not None
                 else "sync_points_corrected_verdict_undetermined"
             )
+            # One correction -> one batch for every announcement it withdraws.
+            # The batch row is created lazily, only when the first withdrawal
+            # actually happens, so a correction that retracts nothing emits no
+            # batch id at all.
+            if batch_id is None:
+                batch_id = _open_retraction_batch(conn, "correction", reason)
             closed_at = utc_now()
             conn.execute(
                 "UPDATE publication SET status = 'retracted', closed_at = ?, "
-                "close_reason = ? WHERE id = ?",
-                (closed_at, reason, pub["id"]),
+                "close_reason = ?, retraction_batch_id = ? WHERE id = ?",
+                (closed_at, reason, batch_id, pub["id"]),
             )
             retracted.append(
                 {
@@ -235,12 +275,14 @@ def replace_sync_points(db: Database, points: list[SyncPoint]) -> dict:
                     "verdict": pub["verdict"],
                     "closed_at": closed_at,
                     "close_reason": reason,
+                    "retraction_batch_id": batch_id,
                 }
             )
 
     return {
         "sync_points": [_sync_point_row_out(row) for row in stored_rows],
         "offset": {"from_ms": offset.from_ms, "to_ms": offset.to_ms},
+        "retraction_batch_id": batch_id,
         "retracted_publications": retracted,
     }
 
@@ -383,7 +425,12 @@ def publish(db: Database, handover_id: int) -> dict:
 
 
 def retract(db: Database, handover_id: int, reason: str, expected_revision: int | None) -> dict:
-    """Referee retracts the active publication (manual withdrawal)."""
+    """Referee retracts the active publication (manual withdrawal).
+
+    A manual withdrawal always forms its own single-entry batch, created in
+    the same writer transaction as the publication update so a write failure
+    leaves both the announcement and the audit trail untouched.
+    """
 
     with db.write_tx() as conn:
         _load_handover_row(conn, handover_id)
@@ -395,24 +442,18 @@ def retract(db: Database, handover_id: int, reason: str, expected_revision: int 
                 409,
                 f"公告版本已变化（当前为第 {active['revision']} 版），请刷新后重试",
             )
+        batch_reason = reason or "referee_retracted"
+        batch_id = _open_retraction_batch(conn, "manual", batch_reason)
         closed_at = utc_now()
         conn.execute(
             "UPDATE publication SET status = 'retracted', closed_at = ?, "
-            "close_reason = ? WHERE id = ?",
-            (closed_at, reason or "referee_retracted", active["id"]),
+            "close_reason = ?, retraction_batch_id = ? WHERE id = ?",
+            (closed_at, batch_reason, batch_id, active["id"]),
         )
         row = conn.execute(
             "SELECT * FROM publication WHERE id = ?", (active["id"],)
         ).fetchone()
-        return {
-            "handover_id": row["handover_id"],
-            "revision": row["revision"],
-            "status": row["status"],
-            "verdict": row["verdict"],
-            "signed_at": row["signed_at"],
-            "closed_at": row["closed_at"],
-            "close_reason": row["close_reason"],
-        }
+        return _retraction_out(row)
 
 
 def list_publications(db: Database, handover_id: int) -> dict:
@@ -445,4 +486,80 @@ def list_announcements(db: Database) -> dict:
                 }
                 for row in rows
             ]
+        }
+
+
+# ------------------------------------------------------- withdrawal audit flow
+
+
+def _batch_retraction_rows(conn: sqlite3.Connection, batch_id: int) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM publication WHERE retraction_batch_id = ? "
+        "ORDER BY id",
+        (batch_id,),
+    ).fetchall()
+    return [_retraction_out(row) for row in rows]
+
+
+def list_retraction_batches(db: Database) -> dict:
+    """Withdrawal audit flow, newest landing batch first.
+
+    Ordering is by the AUTOINCREMENT batch id -- the actual order the batches
+    landed in the database -- never by ``closed_at``/``created_at``.  Two
+    batches stamped in the same millisecond, or batches created after the
+    referee machine's clock was wound backwards, therefore still appear in the
+    true operation order.
+
+    Retractions recorded by an older database version have no batch row: they
+    remain fully queryable under ``legacy_retractions`` with the batch and
+    ordering marked unknown, instead of being hidden or guessed at.
+    """
+
+    with db.read_tx() as conn:
+        batch_rows = conn.execute(
+            "SELECT * FROM retraction_batch ORDER BY id DESC"
+        ).fetchall()
+        batches = [
+            {
+                "retraction_batch_id": row["id"],
+                "kind": row["kind"],
+                "reason": row["reason"],
+                "created_at": row["created_at"],
+                "retractions": _batch_retraction_rows(conn, row["id"]),
+            }
+            for row in batch_rows
+        ]
+
+        legacy_rows = conn.execute(
+            "SELECT * FROM publication WHERE status = 'retracted' "
+            "AND retraction_batch_id IS NULL ORDER BY id"
+        ).fetchall()
+        legacy = [_retraction_out(row) for row in legacy_rows]
+
+    return {
+        "ordering": "retraction_batch_id_desc",
+        "batches": batches,
+        "legacy_retractions": legacy,
+    }
+
+
+def get_retraction_batch(db: Database, batch_id: int) -> dict:
+    """Look up one withdrawal batch by the id returned in the success response.
+
+    Batch rows are immutable and live in the persistent database, so the same
+    id keeps reconciling after a process restart.
+    """
+
+    with db.read_tx() as conn:
+        row = conn.execute(
+            "SELECT * FROM retraction_batch WHERE id = ?", (batch_id,)
+        ).fetchone()
+        if row is None:
+            raise ServiceError(404, f"撤回批号 {batch_id} 不存在或无法核实")
+        return {
+            "retraction_batch_id": row["id"],
+            "kind": row["kind"],
+            "reason": row["reason"],
+            "created_at": row["created_at"],
+            "retractions": _batch_retraction_rows(conn, row["id"]),
         }

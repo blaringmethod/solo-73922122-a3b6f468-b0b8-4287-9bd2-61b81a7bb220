@@ -116,6 +116,10 @@ class RetractionOut(BaseModel):
     signed_at: str
     closed_at: str
     close_reason: str | None
+    # Withdrawal batch this entry belongs to.  NULL only for retractions
+    # recorded by an older database version; such entries are reported with an
+    # unknown batch and unknown ordering.
+    retraction_batch_id: int | None = None
 
 
 class HandoverJudgementOut(BaseModel):
@@ -163,20 +167,44 @@ class AutoRetractionOut(BaseModel):
     verdict: Literal["in_zone", "out_of_zone"]
     closed_at: str
     close_reason: str
+    # All withdrawals caused by one correction share this single batch id.
+    retraction_batch_id: int
+
+
+class RetractionBatchOut(BaseModel):
+    """One withdrawal batch: a single manual withdrawal or one correction."""
+
+    retraction_batch_id: int
+    kind: Literal["manual", "correction"]
+    reason: str
+    created_at: str
+    retractions: list[RetractionOut]
+
+
+class RetractionBatchListOut(BaseModel):
+    """Audit flow: batches in actual landing order (newest batch first).
+
+    Timestamps are display-only; ordering never relies on the wall clock, so
+    same-millisecond batches and clock roll-backs cannot invert the sequence.
+    """
+
+    ordering: Literal["retraction_batch_id_desc"]
+    batches: list[RetractionBatchOut]
+    # Retractions written by older database versions have no batch row and
+    # cannot be placed in the landing order: kept queryable, marked unknown.
+    legacy_retractions: list[RetractionOut]
 
 
 class SyncPointsReplaceOut(BaseModel):
     sync_points: list[SyncPointOut]
     offset: OffsetOut
+    # NULL when the correction withdrew no announcement: no batch is created.
+    retraction_batch_id: int | None
     retracted_publications: list[AutoRetractionOut]
 
 
 class HandoverListOut(BaseModel):
     handovers: list[HandoverJudgementOut]
-
-
-class RetractionListOut(BaseModel):
-    retractions: list[RetractionOut]
 
 
 class AnnouncementListOut(BaseModel):
